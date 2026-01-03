@@ -1,0 +1,108 @@
+import os
+import re
+import time
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+
+import praw
+from dotenv import load_dotenv
+
+load_dotenv()
+
+CLIENT_ID = os.getenv("REDDIT_CLIENT_ID")
+CLIENT_SECRET = os.getenv("REDDIT_CLIENT_SECRET")
+USER_AGENT = os.getenv("REDDIT_USER_AGENT")
+
+if not (CLIENT_ID and CLIENT_SECRET and USER_AGENT):
+    raise SystemExit("Missing env vars. Set REDDIT_CLIENT_ID, REDDIT_CLIENT_SECRET, REDDIT_USER_AGENT.")
+
+# PRAW uses OAuth and can automatically wait on ratelimits when configured.
+reddit = praw.Reddit(
+    client_id=CLIENT_ID,
+    client_secret=CLIENT_SECRET,
+    user_agent=USER_AGENT,
+    ratelimit_seconds=300,  # wait up to 5 minutes if needed
+)
+
+SUBREDDITS = [
+    "stocks",
+    "investing",
+    "personalfinance",
+    "RealEstate",
+    "RealEstateInvesting",
+    "politics",
+    "PoliticalDiscussion",
+    "history",
+    "AskHistorians",
+]
+
+KEYWORDS = ["inflation", "rate cut", "housing", "election", "tariff", "semiconductor"]
+
+# Minimal retention-friendly storage: keep only IDs + timestamps + aggregates.
+# If you must keep a short snippet for local search, keep it short and expire it quickly.
+STORE_SNIPPET = False
+SNIPPET_MAX_CHARS = 300
+
+def normalize(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "")).strip().lower()
+
+def match_keywords(text: str, keywords: list[str]) -> list[str]:
+    t = normalize(text)
+    hits = []
+    for kw in keywords:
+        if normalize(kw) in t:
+            hits.append(kw)
+    return hits
+
+def iso_utc(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+def main(limit_per_subreddit: int = 50):
+    keyword_counts = Counter()
+    keyword_to_posts = defaultdict(list)
+
+    for sub in SUBREDDITS:
+        subreddit = reddit.subreddit(sub)
+
+        # Pull a small slice of newest posts (limit scope; avoid deep historical pulls)
+        for submission in subreddit.new(limit=limit_per_subreddit):
+            text = f"{submission.title}\n{submission.selftext or ''}"
+            hits = match_keywords(text, KEYWORDS)
+            if not hits:
+                continue
+
+            # Minimal fields: IDs + timestamps + link
+            record = {
+                "subreddit": sub,
+                "post_id": submission.id,
+                "created_utc": iso_utc(submission.created_utc),
+                "permalink": f"https://www.reddit.com{submission.permalink}",
+            }
+
+            if STORE_SNIPPET:
+                snippet = normalize(text)[:SNIPPET_MAX_CHARS]
+                record["snippet"] = snippet
+
+            for kw in hits:
+                keyword_counts[kw] += 1
+                keyword_to_posts[kw].append(record)
+
+            # small sleep to be gentle; PRAW also handles ratelimit waits
+            time.sleep(0.2)
+
+    # Output is aggregate-first (easy to chart later)
+    print("=== Keyword counts ===")
+    for kw, cnt in keyword_counts.most_common():
+        print(f"{kw}\t{cnt}")
+
+    # Print a few example links (no republishing content)
+    print("\n=== Sample links ===")
+    for kw in KEYWORDS:
+        if kw not in keyword_to_posts:
+            continue
+        print(f"\n[{kw}]")
+        for rec in keyword_to_posts[kw][:5]:
+            print(f"- {rec['created_utc']} {rec['subreddit']} {rec['permalink']}")
+
+if __name__ == "__main__":
+    main()
